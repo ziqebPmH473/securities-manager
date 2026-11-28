@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261124-1022';
+const APP_VERSION = 'v20261129-0422';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -16346,6 +16346,7 @@ function tvExportDownload() {
   a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
   a.download = `tradingview-watchlist-${today()}.txt`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast(`TradingView用リストをダウンロードしました（${count}銘柄）`);
 }
 // symbolsOnly: 見出し(###)なしの銘柄だけ。アラート付きの既存ウォッチリストを作り直さず「シンボルを追加」に貼って足す用（2026-11-18）
@@ -16389,6 +16390,7 @@ function exportGeneric(fmtId) {
   a.href = URL.createObjectURL(blob);
   a.download = `securities-generic${fmt ? '-' + fmt.name : ''}-${today()}.csv`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast(`汎用CSVをダウンロードしました${fmt ? `（${fmt.name}）` : ''}`);
 }
 
@@ -17046,6 +17048,7 @@ function exportData() {
   a.href = URL.createObjectURL(blob);
   a.download = `securities-${today()}.json`;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
   toast('データをJSONでダウンロードしました');
 }
 function importData() {
