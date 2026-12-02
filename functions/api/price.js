@@ -64,7 +64,10 @@ async function yahooFetch(url, tag) {
   // また同時に弾かれないようジッタを入れる。
   const waits = [300, 900, 2000];
   for (let a = 0; ; a++) {
-    const res = await fetch(a === 0 ? url : `${url}&_r=${a}`, {
+    // 再試行は query1 ↔ query2 を交互に使う（2026-12-02）。Yahoo の制限はホスト単位で掛かることがあり、
+    // 同じホストを叩き直すだけでは全銘柄が429のまま→「株価が更新できない」になるため。
+    const host = (a % 2 === 1) ? url.replace('://query1.', '://query2.') : url;
+    const res = await fetch(a === 0 ? host : `${host}&_r=${a}`, {
       headers: { 'User-Agent': 'Mozilla/5.0 (compatible; securities-manager/1.0)' },
       cf: { cacheTtl: 60, cacheEverything: true },
     });

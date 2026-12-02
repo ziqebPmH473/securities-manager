@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261129-0422';
+const APP_VERSION = 'v20261203-0848';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -2484,6 +2484,27 @@ const api = {
   // 時間のかかる更新は末尾のバックグラウンドキュー（bgTask）に回し、進捗はトップバー下の細いバーに出す。
   // 市場が閉場中で当日の終値を既に持っている銘柄はスキップ（再取得しない）。米株の時間外(プレ/アフター)は別取得。
   // opts.withHighs は旧仕様（高値も前面で取得）の名残で現在は無視される（高値は常にバックグラウンド）。
+  // 株価が全件取れなかった時の理由を、画面に出せる日本語にする（2026-12-02 すみぽん報告
+  // 「株価が更新できない」：従来は理由を問わず『時間をおいて再度お試しください』で原因が見えなかった）。
+  //   401 = Googleログインの期限切れ（fetchラッパーで無音更新も失敗済み）→ トークンを捨てて「未ログイン」表示に戻す。
+  //          ログインし直すと _onToken が _priceFetchFailed を見て自動で取り直す。
+  //   403 = 許可外アカウント / 429 = Yahoo の一時制限 / それ以外は先頭のエラー文をそのまま添える。
+  _priceFailReason(results) {
+    const st = this._priceBatchStatus || [];
+    if (!gsync._token) return '価格を取得できません（未ログイン）。ログインすると自動で取り直します';
+    if (st.includes(401)) {
+      gsync._token = null; gsync._clearToken();
+      try { render(); } catch (_) {}
+      return 'Googleログインの期限が切れていました。価格更新ボタン左の「⚠ 未ログイン」（または設定画面）からログインし直すと自動で取り直します';
+    }
+    if (st.includes(403)) return '価格を取得できません（このGoogleアカウントは許可されていません）';
+    if (st.length && st.every(x => x === 'net')) return '価格を取得できません（通信できません。電波状況を確認してください）';
+    const errs = (results || []).map(q => q && q.error).filter(Boolean);
+    if (errs.length && errs.every(e => /429/.test(e))) return '価格を取得できません（Yahooが一時的にアクセスを制限中＝429）。数分おいて再度お試しください';
+    const codes = st.filter(x => x !== 200).join(',');
+    const detail = errs[0] || (codes ? `HTTP ${codes}` : '不明');
+    return `価格を取得できませんでした（${detail}）。時間をおいて再度お試しください`;
+  },
   async refreshAll(opts = {}) {
     // 投信(FUND)は自動価格が無く（評価額は手入力）、Yahooに無い協会コードへの無駄な問い合わせで
     // 更新が遅くなるため価格取得対象から除外する
@@ -2513,15 +2534,20 @@ const api = {
       // バッチが終わるたびに件数を進める（並行取得なので完了順に加算）。初回/日次は重いので進捗が動くと安心。
       let doneSym = 0; const totalSym = holdSymbols.length;
       if (totalSym) busyMsg(`株価を取得中… 0/${totalSym}件`);
+      // 失敗理由の記録（2026-12-02）: 以前は 401/429/500 も通信断も一律 {} に潰していたため、
+      // 全滅時に「時間をおいて再度お試しください」しか出せず、ログイン切れなのかYahoo側の拒否なのか判別できなかった。
+      const batchStatus = [];
       const reqs = batches.map(b =>
         fetch(`/api/price?symbols=${encodeURIComponent(b.join(','))}`)
-          .then(r => r.ok ? r.json() : {}).catch(() => ({}))
+          .then(r => { batchStatus.push(r.status); return r.ok ? r.json() : {}; })
+          .catch(e => { batchStatus.push('net'); return {}; })
           .then(res => { doneSym = Math.min(doneSym + b.length, totalSym); busyMsg(`株価を取得中… ${doneSym}/${totalSym}件`); return res; }));
       const lightIdx = reqs.length;
       reqs.push(fetch(`/api/price?mode=light&wk=1&symbols=${encodeURIComponent(lightSymbols.join(','))}`).then(r => r.ok ? r.json() : {}).catch(() => ({})));
       const results = await Promise.all(reqs);
       lightQuotes = results[lightIdx] || {};
       quotes = Object.assign({}, ...results.slice(0, lightIdx));
+      this._priceBatchStatus = batchStatus;
     } catch (e) {
       toast('価格取得に失敗（手入力で更新できます）');
       return;
@@ -2593,7 +2619,7 @@ const api = {
     if (this._priceFetchFailed) {
       // 全滅＝ほぼ未ログイン(401)か障害。時刻を進めず、throw して呼び出し元に「失敗」を見せる
       // （手動更新なら withBusy が「失敗しました：…」表示）。ログイン成功時に自動で取り直す（_onToken）。
-      throw new Error(gsync._token ? '価格を取得できませんでした（時間をおいて再度お試しください）' : '価格を取得できません（未ログイン）。ログインすると自動で取り直します');
+      throw new Error(this._priceFailReason(secs.map(yahooSymbol).map(k => quotes[k])));
     }
     // 前日終値を取得（light=range=5d を取引所TZの今日基準で選別＝プレ前/休場/日中の市場日替わりでも常に正しい）。
     // ガードは「最後の取得から5分以上経過 or ロジック版更新」のみ＝時間スロットル。
