@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261203-0848';
+const APP_VERSION = 'v20261203-0858';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -2499,7 +2499,8 @@ const api = {
     }
     if (st.includes(403)) return '価格を取得できません（このGoogleアカウントは許可されていません）';
     if (st.length && st.every(x => x === 'net')) return '価格を取得できません（通信できません。電波状況を確認してください）';
-    const errs = (results || []).map(q => q && q.error).filter(Boolean);
+    // 404（Yahooに無い銘柄）は全滅判定から除外済み。理由表示も404以外のエラーを優先する
+    const errs = (results || []).map(q => q && q.error).filter(e => e && !/Yahoo 404/.test(e));
     if (errs.length && errs.every(e => /429/.test(e))) return '価格を取得できません（Yahooが一時的にアクセスを制限中＝429）。数分おいて再度お試しください';
     const codes = st.filter(x => x !== 200).join(',');
     const detail = errs[0] || (codes ? `HTTP ${codes}` : '不明');
@@ -2613,7 +2614,12 @@ const api = {
     //   朝はGoogleトークンが失効しており、起動時の自動更新がログイン確定前に走ると価格APIが全件401で
     //   空振りする。従来は0件でも時刻を進めていたため「更新時刻は今なのに株価は昨日のまま」に見えた。
     //   取得対象0件（閉場中で全銘柄スキップ）は正常なので時刻を進める。
-    this._priceFetchFailed = okCount === 0 && secs.length > 0;
+    // ★Yahooに存在しない銘柄（404＝上場廃止・コード変更・入力ミス）は「失敗」に数えない（2026-12-03 すみぽん報告）。
+    //   閉場中は他の銘柄が終値取得済みでスキップされ、取得対象が「価格未取得の404銘柄」だけになる。
+    //   その1件が404→okCount=0で全滅扱いになり、毎回「失敗しました」が出ていた（実例: 9508.T）。
+    //   404銘柄は完了メッセージで名指しして知らせ、失敗判定は「404以外の取得対象があるのに1件も取れない」時だけにする。
+    const notFound = secs.filter(s => { const q = quotes[yahooSymbol(s)]; return q && q.error && /Yahoo 404/.test(q.error); });
+    this._priceFetchFailed = okCount === 0 && secs.length - notFound.length > 0;
     if (!this._priceFetchFailed) store.data.lastPriceUpdate = new Date().toISOString();
     store.save();
     if (this._priceFetchFailed) {
@@ -2653,7 +2659,8 @@ const api = {
     // 「本当に取ったのか」が分かるよう件数を明示する（2026-09-28 すみぽん指摘）。
     const skipped = allSecs.length - secs.length;
     // 米株の時間外（プレ/アフター）は株価とは別に取得するため別枠で数える（株価を省略した米株でも時間外は取る）。
-    const msg = `価格を更新しました（株価 ${okCount}件${extCount ? `・米株時間外 ${extCount}件` : ''}を取得${skipped ? `／終値取得済みで株価を省略 ${skipped}件` : ''}）`;
+    const nfMsg = notFound.length ? `。※Yahooにデータが無い銘柄 ${notFound.length}件（上場廃止・コード変更の可能性）: ${notFound.slice(0, 5).map(s => s.ticker).join(', ')}${notFound.length > 5 ? ' ほか' : ''}` : '';
+    const msg = `価格を更新しました（株価 ${okCount}件${extCount ? `・米株時間外 ${extCount}件` : ''}を取得${skipped ? `／終値取得済みで株価を省略 ${skipped}件` : ''}）${nfMsg}`;
     toast(msg);
     return msg;
   },
