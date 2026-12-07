@@ -1893,3 +1893,12 @@ S&P500・NASDAQ100・日経平均・TOPIX(1306.T)・ドル円を、いまのグ�
 - 「銘柄だけコピー」：見出し(###)なしの銘柄だけをカンマ区切りでコピー。リストに付けたアラートを残すため、既存リストの「シンボルを追加」に貼り付けて足す用（インポートは毎回新しいリストになるため）。
   - 見出し名にカンマを入れない（ファイルがカンマ区切りのため）。日本株は「2.5万円」、米株は「$1000」表記。
 - 選択内容は `store.data.settings.tvExport`（bounds/scope/markets/ratingMin/ratingMax/noRating/excludeEtf）に保存（ルール7。settings は keyedTs なので SCHEMA 追加不要）。
+
+## 30. 米国株 23時間取引（夜間セッション）対応（2026-12-07 追加）
+2026-12-06(日) 21:00 ET から Nasdaq / NYSE Arca が夜間セッション（ET 21:00〜翌4:00、20:00〜21:00 は休止）を開始。時間外列に「夜間」を追加した。
+
+- **セッション区分（ET）**: night 21:00-4:00 / pre 4:00-9:30 / regular 9:30-16:00 / post 16:00-20:00。`price.js` の `etSession(sec)` で判定。
+- **JST 換算（`app.js` `usExtPhase()`）**: 夏 night 10:00-17:00 → pre 17:00-22:30 → regular → post 翌5:00-9:00 → 休止 9:00-10:00（冬は各+1時間）。night は JST 月〜金（ET 日曜夜〜木曜夜）。
+- **`/api/price?ext=1`**: Yahoo includePrePost の直近足をセッション判定し、regular 以外なら `extPrice/extType(pre|post|night)/extAt` を返す。Finnhub キーがある時は**夜間時間帯のみ** quote を1回追加し、約定時刻 `t` が night かつ Yahoo 足より新しければ採用（`extSource:'finnhub'`）。診断用に `fh:{price,at,session}` も返す。
+- **データ源の現状（2026-12-07 調査）**: Yahoo chart API は夜間の足を**未配信**（currentTradingPeriod も pre/regular/post のみ）。未配信の間は直近のアフター値が「アフター」表示のまま出る。配信開始後は改修なしで「夜間」になる。Finnhub quote が夜間約定を返すかは本番で `fh.session` を見て要確認。
+- 夜間の約定は**公式の日中高値・安値・終値には影響しない**（取引所仕様）ため、現在値・前日比・トリガー判定は従来どおりレギュラー基準のまま。

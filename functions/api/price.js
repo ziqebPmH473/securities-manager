@@ -92,7 +92,7 @@ function symbolType(sym) {
 async function fetchOne(symbol, finnhubKey, opts = {}) {
   const type = symbolType(symbol);
   // 米株のプレ/アフター取得（時間外列用）。Yahoo includePrePost で現在値＋時間外価格を返す
-  if (opts.ext && type === 'us') return fetchUsExtended(symbol);
+  if (opts.ext && type === 'us') return fetchUsExtended(symbol, finnhubKey);
   // 軽量モード: 高値不要・短期間のみ。Finnhub経由(米株3往復)を避けYahooの短期間取得に統一して高速化
   if (opts.mode === 'light') {
     const q = await fetchYahoo(symbol, type, opts.range || '1d', false);
@@ -142,10 +142,23 @@ async function fetchFinnhub(symbol, token, withHighs) {
   return { price, prevClose, prevDayPct, high5y, high52w, high5yDate, high52wDate, low1y, low3y, low1yDate, low3yDate, low5y, high10y, low10y, currency: 'USD', source, volume: yq ? yq.volume : null, fetchedAt: new Date().toISOString() };
 }
 
-// ---------- 米株 プレ/アフター（時間外）----------
-// Yahoo の includePrePost で当日分(1分足)を取得。現在値=レギュラー、extPrice=プレ/アフターの直近値。
-// 現在がプレ/アフターの取引時間内のときだけ extPrice を返す（それ以外は null＝時間外取引なし）。
-async function fetchUsExtended(symbol) {
+// ---------- 米株 プレ/アフター/夜間（時間外）----------
+// Yahoo の includePrePost で当日分(5分足)を取得。現在値=レギュラー、extPrice=時間外の直近値。
+// セッション判定は「直近の有効終値の米国東部時刻(ET)」で行う:
+//   pre 4:00-9:30 / regular 9:30-16:00 / post 16:00-20:00 / night 21:00-翌4:00（2026-12-06〜 23時間取引の夜間セッション）
+// レギュラー時間中の足だけは null（時間外ではない）。20:00-21:00 は休止なので来ない想定だが来たら post 扱い。
+// 2026-12-07 時点で Yahoo は夜間の足を配信していない（pre/regular/post のみ）。配信が始まれば自動で night として拾う。
+// Finnhub キーがあれば、夜間時間帯だけ quote を1回追加で引き、約定時刻 t が夜間セッションかつ Yahoo の直近足より新しければ採用する。
+function etSession(sec) {
+  const off = usEtDST(sec * 1000) ? -4 : -5;             // ET = UTC + off
+  const et = new Date((sec + off * 3600) * 1000);
+  const m = et.getUTCHours() * 60 + et.getUTCMinutes();
+  if (m >= 240 && m < 570) return 'pre';                 // 4:00-9:30
+  if (m >= 570 && m < 960) return 'regular';             // 9:30-16:00
+  if (m >= 960 && m < 1260) return 'post';               // 16:00-21:00（20:00-21:00 は休止）
+  return 'night';                                         // 21:00-翌4:00
+}
+async function fetchUsExtended(symbol, finnhubKey) {
   const u = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=1d&interval=5m&includePrePost=true${bust()}`;
   const res = await yahooFetch(u, `ext ${symbol}`);
   const data = await res.json();
@@ -155,22 +168,33 @@ async function fetchUsExtended(symbol) {
   const quote = r.indicators && r.indicators.quote && r.indicators.quote[0];
   const ts = r.timestamp || [];
   const closes = (quote && quote.close) || [];
-  // 直近の有効終値の「米国東部時刻(ET)」でセッションを判定（pre 4:00-9:30 / regular 9:30-16:00 / post 16:00-20:00）。
-  // これにより、アフター終了後〜翌プレ前でも当日のアフター終値を時間外として返せる（レギュラー時間中だけ null）。
   let li = -1;
   for (let i = closes.length - 1; i >= 0; i--) { if (typeof closes[i] === 'number') { li = i; break; } }
-  let extType = null, extPrice = null;
+  let extType = null, extPrice = null, extAt = null, extSource = 'yahoo';
   if (li >= 0 && ts[li]) {
-    const off = usEtDST(ts[li] * 1000) ? -4 : -5;             // ET = UTC + off
-    const et = new Date((ts[li] + off * 3600) * 1000);
-    const etMin = et.getUTCHours() * 60 + et.getUTCMinutes();
-    if (etMin >= 240 && etMin < 570) { extType = 'pre'; extPrice = closes[li]; }       // 4:00-9:30
-    else if (etMin >= 960 && etMin < 1200) { extType = 'post'; extPrice = closes[li]; } // 16:00-20:00
+    const ses = etSession(ts[li]);
+    if (ses !== 'regular') { extType = ses; extPrice = closes[li]; extAt = ts[li]; }
+  }
+  // 夜間時間帯は Finnhub の直近約定も確認（Yahoo が夜間未配信でも Finnhub が持っていれば拾う）
+  let fh = null;
+  if (finnhubKey && etSession(Math.floor(Date.now() / 1000)) === 'night') {
+    try {
+      const fr = await fetch(`https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}&token=${finnhubKey}`, { headers: { 'User-Agent': 'securities-manager/1.0' } });
+      const q = fr.ok ? await fr.json() : {};
+      const c = num(q.c), t = num(q.t);
+      if (c && t) {
+        fh = { price: c, at: t, session: etSession(t) };
+        if (fh.session === 'night' && (extAt == null || t > extAt)) { extType = 'night'; extPrice = c; extAt = t; extSource = 'finnhub'; }
+      }
+    } catch (_) { /* Finnhub 失敗時は Yahoo の値のまま */ }
   }
   return {
-    price: num(meta.regularMarketPrice),       // レギュラー現在値（プレ/アフター中は当日の引け or 前日終値）
+    price: num(meta.regularMarketPrice),       // レギュラー現在値（時間外中は当日の引け or 前日終値）
     prevClose: num(meta.chartPreviousClose ?? meta.previousClose),
-    extPrice, extType,                          // 時間外価格と種別（pre/post）。時間外取引中以外は null
+    extPrice, extType,                          // 時間外価格と種別（pre/post/night）。レギュラー中は null
+    extAt: extAt ? new Date(extAt * 1000).toISOString() : null, // 時間外価格の約定（足）時刻
+    extSource,
+    fh,                                         // 診断用: Finnhub quote の値・約定時刻・セッション（夜間時間帯のみ）
     currency: meta.currency || 'USD',
     source: 'yahoo-ext',
     fetchedAt: new Date().toISOString(),

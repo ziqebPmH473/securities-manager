@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261203-0858';
+const APP_VERSION = 'v20261207-1213';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -2466,10 +2466,13 @@ function usRegularOpen() {
   if (day >= 2 && day <= 6 && min < regEndNext) return true;    // 翌朝側（Tue-Sat）
   return false;
 }
-// 米国株 時間外フェーズ 'pre'|'post'|null（JST換算・DST自動）。夏 pre17:00-22:30 / post 翌5:00-9:00。
+// 米国株 時間外フェーズ 'night'|'pre'|'post'|null（JST換算・DST自動）。
+//   夏 night 10:00-17:00 / pre 17:00-22:30 / post 翌5:00-9:00（冬はそれぞれ+1時間）。null = 休止(post後〜night前の1時間)・週末。
+//   night = 2026-12-06〜の23時間取引の夜間セッション（ET 21:00-翌4:00。日曜夜〜木曜夜＝JST 月〜金の日中）。
 function usExtPhase() {
   const { day, min } = jstNow(), dst = usDST(Date.now());
-  const preStart = dst ? 1020 : 1080, regStart = dst ? 1350 : 1410, regEndNext = dst ? 300 : 360, postEndNext = dst ? 540 : 600;
+  const nightStart = dst ? 600 : 660, preStart = dst ? 1020 : 1080, regStart = dst ? 1350 : 1410, regEndNext = dst ? 300 : 360, postEndNext = dst ? 540 : 600;
+  if (day >= 1 && day <= 5 && min >= nightStart && min < preStart) return 'night';
   if (day >= 1 && day <= 5 && min >= preStart && min < regStart) return 'pre';
   if (day >= 2 && day <= 6 && min >= regEndNext && min < postEndNext) return 'post';
   return null;
@@ -2777,7 +2780,7 @@ const api = {
     return updatedCount;
   },
 
-  // 米株のプレ/アフター価格を「時間外」列(prices.extPrice/extType)に保存。
+  // 米株のプレ/アフター/夜間価格を「時間外」列(prices.extPrice/extType)に保存。
   // レギュラー時間中はクリア（当日レギュラーを取得＝時間外は無効）。アフター終了後〜翌プレ前は当日アフター終値を保持・表示。
   // 取得は: プレ/アフター中はライブ更新、ギャップ(アフター後)は当日アフター終値が未取得の銘柄だけ（次プレまで再取得しない）。
   async refreshExtended(allSecs) {
@@ -2789,9 +2792,9 @@ const api = {
       if (changed) store.save();
       return 0;
     }
-    const phase = usExtPhase(); // 'pre' | 'post' | null（=アフター後ギャップ）
+    const phase = usExtPhase(); // 'night' | 'pre' | 'post' | null（=アフター後ギャップ・週末）
     const need = usSecs.filter(s => {
-      if (phase) return true; // プレ/アフター中はライブ更新
+      if (phase) return true; // 夜間/プレ/アフター中はライブ更新（夜間の値が未配信なら直近アフター値が返る）
       const p = store.data.prices[priceKey(s)] || {}; // ギャップ: 当日アフター終値を未取得なら取りに行く
       return !(p.extDate === today() && p.extType === 'post');
     });
@@ -4149,10 +4152,10 @@ const COL_RENDERERS = {
   sigType:   (s,c) => `<td class="l">${c.ev ? (c.ev.type === 'initial' ? '初回購入' : '買い増し') : muted}</td>`,
   // 現在値: 価格があれば株探チャートへの外部リンク。未取得時は手入力ボタンのまま。
   price:     (s,c) => `<td>${c.price != null ? `<a href="${kabutanUrl(s)}" target="_blank" rel="noopener" class="lnk-ext">${fmtAmt(c.price, c.market)}</a>` : c.priceCell}</td>`,
-  // 時間外: 米株プレ/アフター価格＋変動率（対・直近レギュラー終値）＋種別タグ。
+  // 時間外: 米株プレ/アフター/夜間価格＋変動率（対・直近レギュラー終値）＋種別タグ。
   // 基準は p.price（regularMarketPrice＝直近レギュラー終値: プレ中=昨日終値 / アフター中=当日終値）。
   // p.prevClose は日足の「最後から2番目」で前々日終値になりプレで1日ズレるため使わない。
-  extPrice:  (s,c) => { const p = store.data.prices[priceKey(s)] || {}; if (p.extPrice == null) return `<td>${muted}</td>`; const lbl = p.extType === 'pre' ? 'プレ' : p.extType === 'post' ? 'アフター' : ''; const base = p.price != null ? p.price : p.prevClose; const d = (base && p.extPrice) ? (p.extPrice - base) / base * 100 : null; return `<td class="${d != null ? cls(d) : ''}">${fmtAmt(p.extPrice, c.market)}${d != null ? ` <span style="font-size:11px">${signed(d)}%</span>` : ''} <span class="muted" style="font-size:10px">${lbl}</span></td>`; },
+  extPrice:  (s,c) => { const p = store.data.prices[priceKey(s)] || {}; if (p.extPrice == null) return `<td>${muted}</td>`; const lbl = p.extType === 'pre' ? 'プレ' : p.extType === 'post' ? 'アフター' : p.extType === 'night' ? '夜間' : ''; const base = p.price != null ? p.price : p.prevClose; const d = (base && p.extPrice) ? (p.extPrice - base) / base * 100 : null; return `<td class="${d != null ? cls(d) : ''}">${fmtAmt(p.extPrice, c.market)}${d != null ? ` <span style="font-size:11px">${signed(d)}%</span>` : ''} <span class="muted" style="font-size:10px">${lbl}</span></td>`; },
   // 前日比: 株探チャートへの外部リンク。条件付き背景・文字色(緑/赤)は維持。
   day:       (s,c) => { const v = c.dayChg; return `<td class="${cls(v)}"><a href="${kabutanUrl(s)}" target="_blank" rel="noopener" class="lnk-ext">${v != null ? signed(v) + '%' : '—'}</a></td>`; },
   // 前日終値: 日次 light(range=1d) 取得の確定値。引け日(MM-DD)を小さく併記。
