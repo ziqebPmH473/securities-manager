@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261207-1213';
+const APP_VERSION = 'v20261211-1535';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -3224,10 +3224,17 @@ const listState = {
 };
 // カラム設定: 市場ごとに [{key, visible}] の配列
 let colPrefs = {};
+// 列ピッカーの下書き（2026-12-11 すみぽん指示: 「適用」を押すまで保存しない。「既定に戻す」を誤って押しても
+// ×/Esc/枠外クリックで閉じれば元に戻る）。開いている間は colPrefs を画面用に直接いじるが、保存(saveColPrefs)と
+// 同期(dataBundle)には開いた時点のスナップショット(snap)を使う。{ market, snap(JSON文字列), touched:Set, committing }
+var _cpDraft = null;
 function loadColPrefs() {
   try { colPrefs = JSON.parse(localStorage.getItem(COL_PREFS_KEY)) || {}; } catch(_) { colPrefs = {}; }
 }
-function saveColPrefs() { localStorage.setItem(COL_PREFS_KEY, JSON.stringify(colPrefs)); }
+function saveColPrefs() {
+  if (_cpDraft && !_cpDraft.committing) return; // 列ピッカーで編集中（未適用）は保存しない
+  localStorage.setItem(COL_PREFS_KEY, JSON.stringify(colPrefs));
+}
 // ユーザーが実際に列を編集した時だけ呼ぶ。市場ごとの編集時刻(_ts)を更新し、同期マージで「最新の編集が勝つ」
 // 判定に使う。reconcile/reset（画面表示に伴う受動的な補完）では呼ばない＝別端末の本物の編集を上書きしない。
 function touchColPrefs(market) {
@@ -3266,6 +3273,8 @@ function colLayoutWriteBack(scope) {
 }
 // パターンを適用（id=''で「なし」＝現在の列設定はそのまま残して紐づけだけ外す）。fromPicker=列ピッカーから呼ばれた時は再表示
 function colApplyLayout(scope, id, fromPicker) {
+  // 列ピッカー内で切り替えた時は、未適用の編集を捨ててから切り替える（誤操作した下書きを旧パターンへ書き戻さない）
+  if (fromPicker) cpDiscard();
   if (!id) { delete colPrefs[scope + '#layoutId']; saveColPrefs(); touchColPrefs(scope + '#layoutId'); }
   else {
     const l = colLayoutsLive(scope).find(x => String(x.id) === String(id)); if (!l) return;
@@ -3284,7 +3293,10 @@ function colSaveLayoutAs(scope) {
   const arr = colLayouts(scope); const now = new Date().toISOString();
   const snap = colLayoutSnapshot(scope);
   let ex = arr.find(l => l && !l.deleted && l.name === name);
-  if (ex) { if (!confirm(`「${name}」は既にあります。現在の列設定で上書きしますか？`)) return; Object.assign(ex, snap, { updatedAt: now }); }
+  if (ex) { if (!confirm(`「${name}」は既にあります。現在の列設定で上書きしますか？`)) return; }
+  // 「保存」は明示操作なので画面の編集をここで確定（旧パターンへは書き戻さず、新しいパターンにだけ入れる）
+  cpEnd(false);
+  if (ex) Object.assign(ex, snap, { updatedAt: now });
   else { ex = { id: 'cl' + Date.now(), name, ...snap, updatedAt: now }; arr.push(ex); }
   colPrefs[scope + '#layouts'] = arr; colPrefs[scope + '#layoutId'] = String(ex.id);
   saveColPrefs(); touchColPrefs(scope + '#layouts'); touchColPrefs(scope + '#layoutId');
@@ -3294,6 +3306,7 @@ function colSaveLayoutAs(scope) {
 function colRenameLayout(scope) {
   const l = colActiveLayout(scope); if (!l) { toast('名前を変えるパターンを先に選んでください'); return; }
   const name = (prompt('新しいパターン名', l.name) || '').trim(); if (!name || name === l.name) return;
+  cpEnd(); // 名前変更は明示操作なので、画面の編集もここで確定
   l.name = name; l.updatedAt = new Date().toISOString();
   saveColPrefs(); touchColPrefs(scope + '#layouts');
   openColPicker(scope);
@@ -3301,6 +3314,7 @@ function colRenameLayout(scope) {
 function colDeleteLayout(scope) {
   const l = colActiveLayout(scope); if (!l) { toast('削除するパターンを先に選んでください'); return; }
   if (!confirm(`列パターン「${l.name}」を削除しますか？（現在の列の表示はそのまま残ります）`)) return;
+  cpEnd(); // 削除は明示操作なので、画面の編集もここで確定（削除するパターン以外へは書き戻らない）
   l.deleted = true; l.updatedAt = new Date().toISOString(); // トンボストン（同期で復活しない）
   delete colPrefs[scope + '#layoutId'];
   saveColPrefs(); touchColPrefs(scope + '#layouts'); touchColPrefs(scope + '#layoutId');
@@ -3316,16 +3330,19 @@ function colPatternSelHtml(scope, style, fromPicker) {
     + `</select>`;
 }
 // バックアップ/同期用の“全状態”バンドル。store.data に加え列設定(colPrefs)も同梱（_colPrefs）
-function dataBundle() { return Object.assign({}, store.data, store._withTombstones(), { _colPrefs: colPrefs, _filterPresets: fltPresets }); }
+// 列ピッカーで未適用の編集中は、編集前のスナップショットを同期に出す（未適用の変更を Drive へ流さない）
+function dataBundle() { return Object.assign({}, store.data, store._withTombstones(), { _colPrefs: _cpDraft ? JSON.parse(_cpDraft.snap) : colPrefs, _filterPresets: fltPresets }); }
 // バンドルを復元（store.data ＋ 列設定 ＋ フィルターパターン）。各 _xxx が無い旧バックアップとも互換
 function restoreBundle(obj) {
   if (!obj || typeof obj !== 'object') throw new Error('データ形式が不正です');
   const cp = obj._colPrefs; delete obj._colPrefs;
   const fp = obj._filterPresets; delete obj._filterPresets;
   store.data = obj; store._splitTombstones(); store.save();   // 復元データ内の削除済み行を退避してから保存
-  if (cp && typeof cp === 'object') { colPrefs = cp; saveColPrefs(); }
+  // 列ピッカーで編集中なら画面の下書きは残し、「元に戻す先」(snap)だけを同期結果に差し替える
+  // （キャンセル＝同期後の状態に戻る／適用＝下書きを採用）
+  if (cp && typeof cp === 'object') { if (_cpDraft) _cpDraft.snap = JSON.stringify(cp); else { colPrefs = cp; saveColPrefs(); } }
   if (Array.isArray(fp)) { fltPresets = fp; saveFilterPresets(); }
-  store.load(); loadColPrefs(); loadFilterPresets();
+  store.load(); if (!_cpDraft) loadColPrefs(); loadFilterPresets();
 }
 
 // ===== 銘柄名・コードの検索正規化 =====
@@ -5501,8 +5518,50 @@ function anaColTagHtml(key) {
   return `<span class="cp-side" style="color:${tg.c};border-color:${tg.c}">${tg.t}</span>`;
 }
 
+// ---- 列ピッカーの下書き（「適用」まで保存しない）----
+// 開いた時点の colPrefs を snap に取り、以後の編集は画面上(colPrefs)だけ。適用=cpEnd（保存＋_ts 更新＋
+// 適用中パターンへ書き戻し）、×/Esc/枠外/キャンセル=cpDiscard（snap へ戻す）。
+function cpBeginDraft(market) {
+  if (_cpDraft && _cpDraft.market === market) return; // 再描画（並び替え等）は同じ下書きを続ける
+  if (_cpDraft) cpDiscard();
+  _cpDraft = { market, snap: JSON.stringify(colPrefs), touched: new Set(), committing: false };
+}
+// 編集を記録（下書き中は保存しない。下書きが無い時＝ピッカー外から呼ばれた時は従来どおり即保存）
+function cpTouch(...keys) {
+  if (_cpDraft) keys.forEach(k => _cpDraft.touched.add(k));
+  else { saveColPrefs(); keys.forEach(k => touchColPrefs(k)); }
+}
+// 下書きを確定して終了。writeBack=false は「名前を付けて保存」用（旧パターンへ書き戻さず _ts だけ更新）
+function cpEnd(writeBack = true) {
+  const d = _cpDraft; if (!d) return;
+  d.committing = true;
+  try {
+    saveColPrefs();
+    d.touched.forEach(k => {
+      if (writeBack) touchColPrefs(k);
+      else { if (!colPrefs._ts || typeof colPrefs._ts !== 'object') colPrefs._ts = {}; colPrefs._ts[k] = new Date().toISOString(); }
+    });
+    saveColPrefs();
+  } finally { d.committing = false; }
+  _cpDraft = null;
+}
+// 下書きを捨てて開いた時点へ戻す。戻した（＝未適用の編集があった）なら true
+function cpDiscard() {
+  const d = _cpDraft; if (!d) return false;
+  colPrefs = JSON.parse(d.snap);
+  _cpDraft = null;
+  saveColPrefs(); // snap は同期で差し替わっている場合があるので保存し直す（無変更なら同内容）
+  return d.touched.size > 0;
+}
+function cpApply() { cpEnd(); closeModal(); render(); }
+// ×/Esc/枠外クリック/キャンセルで閉じた時（closeModal のフック）
+function cpCancelOnClose() {
+  if (cpDiscard()) { render(); toast('列設定の変更は適用せずに閉じました（元に戻しました）', 3000); }
+}
+
 function openColPicker(market) {
   _colPickerMarket = market;
+  cpBeginDraft(market);
   const isAna = market === 'ANALYSIS' || market === 'ANALYSIS_T';
   // 設定変更で再描画しても一覧のスクロール位置を維持する
   const _prevScroll = (document.querySelector('.cp-wrapper') || {}).scrollTop || 0;
@@ -5551,15 +5610,18 @@ function openColPicker(market) {
       <button type="button" class="btn btn-sm" onclick="colSaveLayoutAs('${market}')" title="現在の列設定（表示・並び・幅・列名・固定）に名前を付けて保存">現在の列設定を保存…</button>
       <button type="button" class="btn btn-sm" onclick="colRenameLayout('${market}')" ${colActiveLayoutId(market) ? '' : 'disabled'}>名前変更…</button>
       <button type="button" class="btn btn-sm" onclick="colDeleteLayout('${market}')" ${colActiveLayoutId(market) ? '' : 'disabled'}>削除</button>
-      <span class="muted" style="font-size:11px;width:100%">${colActiveLayoutId(market) ? `適用中「${esc((colActiveLayout(market) || {}).name || '')}」。この画面での変更はそのパターンに自動保存されます。` : 'パターン未適用（「なし」）。保存すると現在の列設定がパターンになり、以後の変更はそのパターンに自動保存されます。'}</span>
+      <span class="muted" style="font-size:11px;width:100%">${colActiveLayoutId(market) ? `適用中「${esc((colActiveLayout(market) || {}).name || '')}」。この画面での変更は「適用」を押すとそのパターンに保存されます。` : 'パターン未適用（「なし」）。保存すると現在の列設定がパターンになり、以後は「適用」でそのパターンに保存されます。'}</span>
+      <span class="muted" style="font-size:11px;width:100%">変更は「適用」を押すまで保存されません。×・Esc・キャンセルで閉じると元に戻ります（「既定に戻す」も同様）。</span>
     </div>
     <div class="cp-wrapper">
       <div id="cp-list">${itemsHtml}</div>
     </div>
     <div class="form-actions" style="margin-top:12px;flex-wrap:wrap">
       ${copyBtn}
-      <button type="button" class="btn btn-primary" onclick="closeModal();render()">適用</button>
-    </div>`, { wide: true });
+      <span style="flex:1"></span>
+      <button type="button" class="btn" onclick="closeModal()">キャンセル</button>
+      <button type="button" class="btn btn-primary" onclick="cpApply()">適用</button>
+    </div>`, { wide: true, onClose: cpCancelOnClose });
   // 再描画後にスクロール位置を復元（先頭に戻らないように）
   if (_prevScroll) {
     const w = document.querySelector('.cp-wrapper');
@@ -5574,6 +5636,7 @@ function colMarketLabel(m) { return ({ US: '米国株', JP: '日本株', FUND: '
 // 適用中の別パターンへ書き込んでいた。コピー元がパターン未適用なら、コピー先もパターンを外して自由レイアウトへ入れる
 // （適用中の別パターンへ黙って書き戻さない）。
 function copyColLayout(fromMarket, toMarket) {
+  cpEnd(); // コピーは明示操作なので、コピー元の画面の編集もここで確定してからコピーする
   reconcileColPrefs(fromMarket);
   const srcLayout = colActiveLayout(fromMarket);
   colPrefs[toMarket] = colPrefs[fromMarket].map(c => ({ key: c.key, visible: c.visible, width: c.width, labelOverride: c.labelOverride, auto: c.auto }));
@@ -5602,30 +5665,30 @@ function copyColLayout(fromMarket, toMarket) {
 function cpToggle(key, checked) {
   const order = getColOrder(_colPickerMarket);
   const c = order.find(x => x.key === key);
-  if (c) { c.visible = checked; saveColPrefs(); touchColPrefs(_colPickerMarket); }
+  if (c) { c.visible = checked; cpTouch(_colPickerMarket); }
 }
 function cpSetWidth(key, px) {
   const order = getColOrder(_colPickerMarket);
   const c = order.find(x => x.key === key);
-  if (c) { const n = parseInt(px, 10); c.width = (isNaN(n) || n < 40) ? undefined : n; saveColPrefs(); touchColPrefs(_colPickerMarket); }
+  if (c) { const n = parseInt(px, 10); c.width = (isNaN(n) || n < 40) ? undefined : n; cpTouch(_colPickerMarket); }
 }
 // 列幅モード: auto=データ最大幅に自動調整（列名無視）／固定=px指定
 function cpSetAuto(key, checked) {
   const order = getColOrder(_colPickerMarket);
   const c = order.find(x => x.key === key);
-  if (c) { c.auto = !!checked; saveColPrefs(); touchColPrefs(_colPickerMarket); openColPicker(_colPickerMarket); }
+  if (c) { c.auto = !!checked; cpTouch(_colPickerMarket); openColPicker(_colPickerMarket); }
 }
 function cpSetAllWidths() {
   const n = parseInt((document.getElementById('cp-all-width') || {}).value, 10);
   if (isNaN(n) || n < 40) { toast('40以上の幅を入力してください'); return; }
   getColOrder(_colPickerMarket).forEach(c => c.width = n);
-  saveColPrefs(); touchColPrefs(_colPickerMarket); openColPicker(_colPickerMarket);
+  cpTouch(_colPickerMarket); openColPicker(_colPickerMarket);
   toast(`全列幅を ${n}px にしました`, 3000);
 }
 function cpSetLabel(key, val) {
   const order = getColOrder(_colPickerMarket);
   const c = order.find(x => x.key === key);
-  if (c) { const v = (val || '').trim(); c.labelOverride = v || undefined; saveColPrefs(); touchColPrefs(_colPickerMarket); }
+  if (c) { const v = (val || '').trim(); c.labelOverride = v || undefined; cpTouch(_colPickerMarket); }
 }
 function cpDragStart(e, idx) { _dragSrcIdx = idx; e.dataTransfer.effectAllowed = 'move'; e.currentTarget.classList.add('cp-dragging'); }
 function cpDragOver(e, idx) { e.preventDefault(); e.dataTransfer.dropEffect = 'move'; }
@@ -5635,18 +5698,19 @@ function cpDrop(e, idx) {
   const order = getColOrder(_colPickerMarket);
   const [moved] = order.splice(_dragSrcIdx, 1);
   order.splice(idx, 0, moved);
-  saveColPrefs(); touchColPrefs(_colPickerMarket);
+  cpTouch(_colPickerMarket);
   // DOM内で並び替え反映（モーダル再描画）
   openColPicker(_colPickerMarket);
 }
 function cpDragEnd() { _dragSrcIdx = null; document.querySelectorAll('.cp-dragging').forEach(el => el.classList.remove('cp-dragging')); }
-function cpReset() { resetColPrefs(_colPickerMarket); delete colPrefs[_colPickerMarket + '#sticky']; saveColPrefs(); touchColPrefs(_colPickerMarket); touchColPrefs(_colPickerMarket + '#sticky'); openColPicker(_colPickerMarket); }
+// 既定に戻す: 画面上だけ既定にする（「適用」で保存。閉じれば元に戻る）
+function cpReset() { resetColPrefs(_colPickerMarket); delete colPrefs[_colPickerMarket + '#sticky']; cpTouch(_colPickerMarket, _colPickerMarket + '#sticky'); openColPicker(_colPickerMarket); }
 // 列の固定範囲（''=既定 / 0=固定なし / N=左からN列）。表示列の並び・表示状態が変わっても列数指定として維持される
 function cpSetSticky(v) {
   const key = _colPickerMarket + '#sticky';
   if (v === '') delete colPrefs[key];
   else colPrefs[key] = Math.max(0, parseInt(v, 10) || 0);
-  saveColPrefs(); touchColPrefs(key);
+  cpTouch(key);
 }
 
 // ---------- サイン一覧 ----------
@@ -12991,14 +13055,23 @@ function googleSyncSection() {
 }
 
 // ---------- モーダル/フォーム ----------
+// opts.onClose: モーダルを閉じた時（×/Esc/枠外/closeModal）に1回呼ぶフック（列ピッカーの「適用せず閉じたら元に戻す」用）。
+// 別のモーダルに差し替わる時は、前のフックを先に呼ぶ（同じフックでの再描画は継続）。
+var _modalOnClose = null;
 function showModal(title, bodyHtml, opts = {}) {
+  if (_modalOnClose && _modalOnClose !== opts.onClose) { const f = _modalOnClose; _modalOnClose = null; try { f(); } catch (e) { console.error(e); } }
+  _modalOnClose = opts.onClose || null;
   document.getElementById('modal-title').textContent = title;
   document.getElementById('modal-body').innerHTML = bodyHtml;
   const m = document.querySelector('#modal-overlay .modal');
   if (m) { m.classList.toggle('wide', !!opts.wide); m.classList.toggle('modal-fixh', !!opts.fixHeight); } // fixHeight=件数によらず高さ固定
   document.getElementById('modal-overlay').hidden = false;
 }
-function closeModal() { document.getElementById('modal-overlay').hidden = true; }
+function closeModal() {
+  document.getElementById('modal-overlay').hidden = true;
+  const f = _modalOnClose; _modalOnClose = null;
+  if (f) { try { f(); } catch (e) { console.error(e); } }
+}
 
 // 右からスライドするドロワー（銘柄詳細用）。body と foot を分けて表示。
 function showDrawer(title, bodyHtml, footHtml, subHtml) {
