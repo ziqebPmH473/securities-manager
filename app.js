@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261211-1535';
+const APP_VERSION = 'v20261224-2156';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -16345,10 +16345,15 @@ function genericFieldValue(key, s, h) {
 //   未保有 … 銘柄格付（rating、無ければ総合評価 overallGrade）S→D→未設定で見出し分け、中はコード/ティッカー昇順。
 //   格付の範囲（例 S〜B）で全体を絞れる。
 // 選択内容は store.data.settings.tvExport に保存（ルール7。settings は keyedTs なので SCHEMA 追加不要）。
-const TV_DEFAULT = { bounds: '100,250,400,500,600,800,1000', scope: 'all', markets: ['US', 'JP'], ratingMin: 'S', ratingMax: 'D', noRating: true, excludeEtf: true }; // ETFは既定で出力しない（2026-11-18 すみぽん指示。判定は詳細種別 detailTypeOf）
+// 先頭の固定銘柄（指数・為替など。2026-12-24 すみぽん指定）。同名が複数の取引所にあるため「取引所:シンボル」で持つ（MOS だけだと米モザイク社になる。TSE:MOS＝グロース250）。
+//   US100 は CAPITALCOM 版が NAS100 に改名済みのため CFI、SP500/NIKKEI225 は VANTAGE（いずれも TradingView の銘柄ページで実在確認）
+const TV_FIXED_DEFAULT = 'AMEX:SOXL,CFI:US100,VANTAGE:SP500,TVC:NI225,TSE:TOPIX,TSE:MOS,VANTAGE:NIKKEI225,FX:USDJPY,BITSTAMP:BTCUSD';
+const TV_DEFAULT = { fixed: TV_FIXED_DEFAULT, bounds: '100,250,400,500,600,800,1000', scope: 'all', markets: ['US', 'JP'], ratingMin: 'S', ratingMax: 'D', noRating: true, excludeEtf: true }; // ETFは既定で出力しない（2026-11-18 すみぽん指示。判定は詳細種別 detailTypeOf）
 const TV_GRADES = ['S', 'A', 'B', 'C', 'D'];
 function tvPrefs() { return { ...TV_DEFAULT, ...(store.data.settings.tvExport || {}) }; }
 function tvParseBounds(str) { return [...new Set(String(str || '').split(/[,，、\s]+/).map(x => parseFloat(x)).filter(x => isFinite(x) && x > 0))].sort((a, b) => a - b); }
+// 全角・小文字・改行区切りも受ける。見出し(###)は除き、重複は最初の1つだけ
+function tvParseFixed(str) { return [...new Set(String(str || '').normalize('NFKC').toUpperCase().split(/[,、\s]+/).filter(x => x && !x.startsWith('###')))]; }
 function tvGrade(s) { const g = s.rating || s.overallGrade; return TV_GRADES.includes(g) ? g : null; }
 function tvSym(s) { return s.market === 'JP' ? 'TSE:' + String(s.ticker).replace(/\.T$/i, '').toUpperCase() : String(s.ticker).toUpperCase(); } // BRK.B 等も TradingView はドット表記
 // 見出しにカンマを入れない（ファイル自体がカンマ区切りのため）。日本株は ×100円を「万円」表記（100 → 1万円、250 → 2.5万円）
@@ -16360,10 +16365,15 @@ function tvExportSymbols(p) {
   const held = new Set(store.data.holdings.filter(h => (h.quantity || 0) > 0).map(h => h.securityId));
   const byCode = (a, b) => String(a.ticker).localeCompare(String(b.ticker), 'en', { numeric: true });
   const groups = [];
+  // 先頭の固定銘柄。市場・格付・ETF除外の絞り込みは受けない。登録銘柄と重なる分は後ろの見出しから外す（二重に出さない）
+  const fixed = tvParseFixed(p.fixed);
+  if (fixed.length) groups.push({ name: '指数など', syms: fixed });
+  const fixedKeys = new Set(fixed.map(x => x.replace(/^(NASDAQ|NYSE|AMEX|BATS):/, ''))); // 米株は取引所なしで出力しているので合わせる
+  const notFixed = s => !fixedKeys.has(tvSym(s));
   const MK = { US: '米', JP: '日' };
   for (const mk of ['US', 'JP']) {
     if (!p.markets.includes(mk)) continue;
-    const secs = store.data.securities.filter(s => s && !s.deleted && s.market === mk && s.ticker && held.has(s.id) && gOk(s))
+    const secs = store.data.securities.filter(s => s && !s.deleted && s.market === mk && s.ticker && held.has(s.id) && gOk(s) && notFixed(s))
       .map(s => { const a = calc.originalCostNative(s); return { s, amt: a > 0 ? a : null }; });
     const scale = mk === 'JP' ? 100 : 1;
     // バケット番号 = 購入額「以上」になっている区切りの数（区切り値ちょうどは上の段に入る。例 $1000 → 「$1000以上」）。
@@ -16385,7 +16395,7 @@ function tvExportSymbols(p) {
   }
   if (p.scope === 'all') for (const mk of ['US', 'JP']) {
     if (!p.markets.includes(mk)) continue;
-    const secs = store.data.securities.filter(s => s && !s.deleted && s.market === mk && s.ticker && !held.has(s.id) && gOk(s));
+    const secs = store.data.securities.filter(s => s && !s.deleted && s.market === mk && s.ticker && !held.has(s.id) && gOk(s) && notFixed(s));
     for (const g of [...TV_GRADES, null]) {
       const list = secs.filter(s => tvGrade(s) === g).sort(byCode);
       if (list.length) groups.push({ name: `未保有${MK[mk]} 格付${g || '未設定'}`, syms: list.map(tvSym) });
@@ -16400,7 +16410,7 @@ function tvReadForm() {
   return { ...p,
     scope: (document.querySelector('input[name="tv-scope"]:checked') || {}).value || 'all',
     markets: [...document.querySelectorAll('input[name="tv-mk"]:checked')].map(x => x.value),
-    bounds: v('tv-bounds').value, ratingMin: v('tv-rmin').value, ratingMax: v('tv-rmax').value, noRating: v('tv-norating').checked, excludeEtf: v('tv-noetf').checked };
+    fixed: v('tv-fixed').value, bounds: v('tv-bounds').value, ratingMin: v('tv-rmin').value, ratingMax: v('tv-rmax').value, noRating: v('tv-norating').checked, excludeEtf: v('tv-noetf').checked };
 }
 function tvExportText(p = tvReadForm()) {
   const groups = tvExportSymbols(p);
@@ -16409,8 +16419,8 @@ function tvExportText(p = tvReadForm()) {
 function tvExportPreview(save) {
   const p = tvReadForm();
   if (save) {
-    const { bounds, scope, markets, ratingMin, ratingMax, noRating, excludeEtf } = p;
-    store.data.settings.tvExport = { bounds, scope, markets, ratingMin, ratingMax, noRating, excludeEtf };
+    const { fixed, bounds, scope, markets, ratingMin, ratingMax, noRating, excludeEtf } = p;
+    store.data.settings.tvExport = { fixed, bounds, scope, markets, ratingMin, ratingMax, noRating, excludeEtf };
     store.data.settings._updatedAt = store._now(); store.save();
   }
   const { text, count, groups } = tvExportText(p);
@@ -16422,7 +16432,11 @@ function openTradingViewExport() {
   const p = tvPrefs();
   const gsel = (id, val) => `<select id="${id}" onchange="tvExportPreview(true)">${TV_GRADES.map(g => `<option value="${g}" ${g === val ? 'selected' : ''}>${g}</option>`).join('')}</select>`;
   showModal('TradingView用リスト出力', `
-    <p class="muted" style="margin:0 0 8px">TradingView のウォッチリストに読み込める形式で出力します。並びは <strong>保有の米 → 保有の日 → 未保有の米 → 未保有の日</strong>。保有は購入額（列「購入額（本来）」＝取得単価×数量）の多い順（区切りごとに見出し）、未保有は銘柄格付ごと（中はコード順）です。</p>
+    <p class="muted" style="margin:0 0 8px">TradingView のウォッチリストに読み込める形式で出力します。並びは <strong>指数など → 保有の米 → 保有の日 → 未保有の米 → 未保有の日</strong>。保有は購入額（列「購入額（本来）」＝取得単価×数量）の多い順（区切りごとに見出し）、未保有は銘柄格付ごと（中はコード順）です。</p>
+    <div class="field"><label style="font-size:11px">先頭に入れる銘柄（指数・為替など。カンマ区切り、書いた順に出力。空欄なら入れない）</label>
+      <textarea id="tv-fixed" rows="2" onchange="tvExportPreview(true)" oninput="tvExportPreview(false)" style="width:100%;font:12px ui-monospace,monospace">${esc(p.fixed)}</textarea>
+      <div class="muted" style="display:flex;align-items:flex-start;gap:8px;font-size:11.5px;line-height:1.5"><span style="flex:1">「取引所:シンボル」で書くと確実です（例 TSE:TOPIX）。シンボルだけだと別の銘柄になることがあります（MOS → 米国のモザイク社）。</span>
+        <button type="button" class="btn btn-sm" onclick="document.getElementById('tv-fixed').value=TV_FIXED_DEFAULT; tvExportPreview(true)">既定に戻す</button></div></div>
     <div class="field"><label style="font-size:11px">対象</label><div class="tv-opts">
       <label><input type="radio" name="tv-scope" value="held" ${p.scope === 'held' ? 'checked' : ''} onchange="tvExportPreview(true)"> 保有中のみ</label>
       <label><input type="radio" name="tv-scope" value="all" ${p.scope !== 'held' ? 'checked' : ''} onchange="tvExportPreview(true)"> 未保有の登録銘柄も</label></div></div>
