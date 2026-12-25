@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261225-1145';
+const APP_VERSION = 'v20261225-1152';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -16492,7 +16492,7 @@ const TVD_COLS = [
   ['コード', 'ticker'], ['銘柄名', 'name'], ['銘柄格付', 'rating'], ['次回購入', 'trigger'], ['ルール上の次回購入', 'ruleTrigger'],
   ['適用区分', 'trigBasis'], ['ルール下落率', 'ruleDrop'], ['買増固定値', 'fixedBuyPrice'], ['前回購入単価', 'prevBuyPrice'],
   ['買い増しルール', 'ruleName'], ['買い増し予定額', 'buyAmount'], ['補正係数', 'capCoef'], ['補正推奨額', 'capAmount'],
-  ['短期シナリオ', 'stScenario'], ['中期シナリオ', 'mtScenario'], ['数量', 'qty'], ['取得単価', 'avgCost'], ['取得価額', 'cost'],
+  ['短期シナリオ', 'stScenario'], ['中期シナリオ', 'mtScenario'], ['シナリオ分析日', 'scenarioDate'], ['シナリオ時株価', 'scenarioPrice'], ['数量', 'qty'], ['取得単価', 'avgCost'], ['取得価額', 'cost'],
   ['評価額比率', 'ratioValue'], ['購入回数', 'buyCount'], ['前回購入日', 'prevBuyDate'], ['証券会社', 'broker'], ['元本売却済み', 'principalSold'],
   ['時価1位まで', 'capToTop'], ['目標PER株価', 'targetPerPrice'], ['目標PBR株価', 'targetPbrPrice'], ['目標利回り株価', 'targetYieldPrice'],
   ['信用倍率', 'marginRatio'], ['留意銘柄', 'watch'], ['カテゴリ', 'category'], ['ラベル', 'labels'], ['ランキング', 'rankBadge'],
