@@ -11,7 +11,7 @@
  */
 // アプリのバージョン（v{YYYYMMDD}-{HHMM} JST）。コミットのたびに必ず更新し、すみぽんへ報告する（CLAUDE.md ルール8）。
 // 左上のロゴ「証券管理」の下（#app-version）に表示（2026-09-30 マスタ画面から移動）。index.html の ?v= キャッシュバスターも同じ日時に揃える。
-const APP_VERSION = 'v20261224-2156';
+const APP_VERSION = 'v20261225-1145';
 // 留意銘柄（旧称: 注意銘柄）の区分（2026-09-30 導入、2026-10-15 マスタ化）。
 // 保存値 securities[].watch: 通常=false（未設定）/ 注意=true（従来互換）/ それ以外＝留意銘柄マスタ(store.data.watchDefs)の key 文字列
 // （既定: 'pass'=パス・'recheck'=再調査。ユーザーがマスタで追加した区分は自動採番の key）。
@@ -12133,6 +12133,7 @@ function renderImport() {
           <button class="btn btn-primary" onclick="openGenericImport()">汎用取込（列を選んで取込）</button>
           <button class="btn" onclick="openGenericExport()">汎用出力（CSV）</button>
           <button class="btn" onclick="openTradingViewExport()">TradingView用リスト出力</button>
+          <button class="btn" onclick="openTvDash()">TradingView銘柄表（分割コピー）</button>
         </div>
         <p class="muted grp-note">CSV/Excelを貼り付け→列ごとに取込先を選んで上書き（コード・市場は必須）。分析・詳細種別・取得円・保有・メモ・売却前購入額まで自由に取込でき、フォーマット保存も可能。汎用出力した内容はそのまま汎用取込で戻せます（管理項目をすべて往復）。</p>
       </div>
@@ -16478,6 +16479,110 @@ function tvExportCopy(symbolsOnly) {
   if (!count) { toast('対象の銘柄がありません'); return; }
   const out = symbolsOnly ? groups.flatMap(g => g.syms).join(',') : text;
   navigator.clipboard.writeText(out).then(() => toast(`${symbolsOnly ? '銘柄だけ' : ''}コピーしました（${count}銘柄）`), () => toast('コピーできませんでした'));
+}
+
+// ---------- TradingView 銘柄表（自作インジケーター「銘柄別ダッシュボード」に貼る TSV） ----------
+// Pine の文字列は 40,960 文字が上限で、超えた分の行（後ろの銘柄）は読まれない。必要な列だけに絞り、上限に収まるよう分割する。
+// 各分割の先頭に「取込 日時（日本時間）」と見出し行が要る（インジケーター側の仕様。取込日時は通知のリセットに使う）。
+// 値は一覧表と同じ COL_RENDERERS から取り、画面と食い違わないようにする。見出しはインジケーターが探す名前なので、変える時は Pine 側も直す。
+// 現在値・PER・時価総額・高値安値などは TradingView 側で計算するため出さない。
+const TVD_LIMIT = 38000;  // 上限 40,960 に対する余裕込み
+const TVD_SLOTS = 6;      // インジケーターの入力欄の数（銘柄表 1〜6）
+const TVD_COLS = [
+  ['コード', 'ticker'], ['銘柄名', 'name'], ['銘柄格付', 'rating'], ['次回購入', 'trigger'], ['ルール上の次回購入', 'ruleTrigger'],
+  ['適用区分', 'trigBasis'], ['ルール下落率', 'ruleDrop'], ['買増固定値', 'fixedBuyPrice'], ['前回購入単価', 'prevBuyPrice'],
+  ['買い増しルール', 'ruleName'], ['買い増し予定額', 'buyAmount'], ['補正係数', 'capCoef'], ['補正推奨額', 'capAmount'],
+  ['短期シナリオ', 'stScenario'], ['中期シナリオ', 'mtScenario'], ['数量', 'qty'], ['取得単価', 'avgCost'], ['取得価額', 'cost'],
+  ['評価額比率', 'ratioValue'], ['購入回数', 'buyCount'], ['前回購入日', 'prevBuyDate'], ['証券会社', 'broker'], ['元本売却済み', 'principalSold'],
+  ['時価1位まで', 'capToTop'], ['目標PER株価', 'targetPerPrice'], ['目標PBR株価', 'targetPbrPrice'], ['目標利回り株価', 'targetYieldPrice'],
+  ['信用倍率', 'marginRatio'], ['留意銘柄', 'watch'], ['カテゴリ', 'category'], ['ラベル', 'labels'], ['ランキング', 'rankBadge'],
+  ['業種', 'industry'], ['決算ラベル', 'earnLabel'], ['次回決算', 'earnNext'], ['分析メモ', 'analysisNote'], ['メモ', 'memo'],
+];
+const TVD_MEMO = ['analysisNote', 'memo'];
+const TVD_DEFAULT = { scope: 'all', markets: ['JP', 'US'], memo: true };
+let _tvDash = null; // モーダル表示中の分割結果（保存しない）
+function tvdPrefs() { return { ...TVD_DEFAULT, ...(store.data.settings.tvDash || {}) }; } // 保存先は settings（ルール7。keyedTs なので SCHEMA 追加不要）
+function tvdCellText(html) {
+  const t = document.createElement('template'); t.innerHTML = html;
+  const v = t.content.textContent.replace(/\s+/g, ' ').trim();
+  return v === '—' ? '' : v; // 空欄はインジケーター側で「—」になる
+}
+function tvdNowJst() { return new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 16).replace('T', ' ').replace(/-/g, '/'); }
+function tvdBuild(p) {
+  const cols = TVD_COLS.filter(c => p.memo || !TVD_MEMO.includes(c[1]));
+  const held = new Set(store.data.holdings.filter(h => (h.quantity || 0) > 0).map(h => h.securityId));
+  const head = `取込 ${tvdNowJst()}\n${cols.map(c => c[0]).join('\t')}`;
+  const seen = new Set(), dup = [], parts = [];
+  let cur = null;
+  for (const mk of ['JP', 'US']) {
+    if (!p.markets.includes(mk)) continue;
+    const secs = store.data.securities
+      .filter(s => s && !s.deleted && !s.excluded && s.market === mk && s.ticker && (p.scope === 'all' || held.has(s.id)))
+      .sort((a, b) => String(a.ticker).localeCompare(String(b.ticker), 'en', { numeric: true }));
+    for (const s of secs) {
+      const code = String(s.ticker).trim().replace(/\.T$/i, '').toUpperCase();
+      if (seen.has(code)) { dup.push(code); continue; } // 同じコードが2行あるとインジケーターがエラーにするため1行だけ
+      seen.add(code);
+      const ctx = rowContext(s);
+      const line = '\n' + cols.map(([, key]) => key === 'ticker' ? code : tvdCellText(COL_RENDERERS[key](s, ctx))).join('\t');
+      if (!cur || cur.text.length + line.length > TVD_LIMIT) parts.push(cur = { text: head, codes: [], copied: false });
+      cur.text += line; cur.codes.push(code);
+    }
+  }
+  return { parts, count: seen.size, dup };
+}
+function tvdRefresh(save) {
+  const p = {
+    scope: (document.querySelector('input[name="tvd-scope"]:checked') || {}).value || 'all',
+    markets: [...document.querySelectorAll('input[name="tvd-mk"]:checked')].map(x => x.value),
+    memo: document.getElementById('tvd-memo').checked,
+  };
+  if (save) { store.data.settings.tvDash = p; store.data.settings._updatedAt = store._now(); store.save(); }
+  _tvDash = tvdBuild(p);
+  tvdPaint();
+}
+function tvdPaint() {
+  const { parts, count, dup } = _tvDash;
+  const n = parts.length;
+  const rest = n < TVD_SLOTS ? `<div class="muted" style="font-size:12px;margin-top:8px">${n + 1 === TVD_SLOTS ? `銘柄表 ${TVD_SLOTS}` : `銘柄表 ${n + 1}〜${TVD_SLOTS}`} は空にしてください（前回の内容が残っていると、同じ銘柄が重複してエラーになります）。</div>` : '';
+  document.getElementById('tvd-parts').innerHTML = !n ? '<div class="muted">対象の銘柄がありません</div>' : `
+    ${n > TVD_SLOTS ? `<div style="color:var(--red);margin-bottom:8px">分割が${n}個になり、入力欄（${TVD_SLOTS}個）に入り切りません。メモを外すか、対象を保有中のみにしてください。</div>` : ''}
+    ${parts.map((x, i) => `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--border)">
+      <strong>銘柄表 ${i + 1}</strong>
+      <span class="muted" style="flex:1;font-size:12px">${esc(x.codes[0])} 〜 ${esc(x.codes[x.codes.length - 1])}　${x.codes.length}銘柄・${x.text.length.toLocaleString('ja-JP')}文字</span>
+      <button type="button" class="btn ${x.copied ? '' : 'btn-primary'}" onclick="tvdCopy(${i})">${x.copied ? '✓ コピー済み' : 'コピー'}</button></div>`).join('')}
+    ${rest}
+    ${dup.length ? `<div class="muted" style="font-size:12px;margin-top:6px">コードが重複して登録されている銘柄は1行だけ出しました：${esc(dup.join('、'))}</div>` : ''}`;
+  document.getElementById('tvd-count').textContent = `${count}銘柄・${n}個に分割`;
+}
+function tvdCopy(i) {
+  const x = _tvDash && _tvDash.parts[i]; if (!x) return;
+  const done = () => { x.copied = true; tvdPaint(); toast(`「銘柄表 ${i + 1}」に貼り付けてください（${x.codes.length}銘柄）`); };
+  const fallback = () => { // ブラウザがクリップボードAPIを拒否した時は、選択してコピーする従来方式で試す
+    const ta = document.createElement('textarea'); ta.value = x.text; ta.style.cssText = 'position:fixed;top:0;opacity:0';
+    document.getElementById('modal-body').appendChild(ta); ta.select();
+    let ok = false; try { ok = document.execCommand('copy'); } catch (_) {}
+    ta.remove();
+    if (ok) done(); else toast('コピーできませんでした');
+  };
+  if (navigator.clipboard) navigator.clipboard.writeText(x.text).then(done, fallback); else fallback();
+}
+function openTvDash() {
+  const p = tvdPrefs();
+  const on = 'onchange="tvdRefresh(true)"';
+  showModal('TradingView銘柄表（分割コピー）', `
+    <p class="muted" style="margin:0 0 8px">インジケーター「銘柄別ダッシュボード」用の表です。使う列だけに絞り、1欄の文字数上限（40,960文字）に収まるよう自動で分けます。取込日時と見出しの行は、それぞれに付きます。</p>
+    <div class="field"><label style="font-size:11px">対象</label><div class="tv-opts">
+      <label><input type="radio" name="tvd-scope" value="all" ${p.scope !== 'held' ? 'checked' : ''} ${on}> 登録銘柄すべて</label>
+      <label><input type="radio" name="tvd-scope" value="held" ${p.scope === 'held' ? 'checked' : ''} ${on}> 保有中のみ</label></div></div>
+    <div class="field"><label style="font-size:11px">市場・内容</label><div class="tv-opts">
+      <label><input type="checkbox" name="tvd-mk" value="JP" ${p.markets.includes('JP') ? 'checked' : ''} ${on}> 日本株</label>
+      <label><input type="checkbox" name="tvd-mk" value="US" ${p.markets.includes('US') ? 'checked' : ''} ${on}> 米国株</label>
+      <label><input type="checkbox" id="tvd-memo" ${p.memo ? 'checked' : ''} ${on}> 分析メモ・メモも入れる</label></div></div>
+    <div class="field"><label style="font-size:11px">コピーする表（<span id="tvd-count"></span>）</label><div id="tvd-parts"></div></div>
+    <div class="muted" style="font-size:11.5px;line-height:1.6">上から順に「コピー」→ TradingView のインジケーター設定で、同じ番号の「銘柄表」の中身を全部消して貼り付け。最後に、アラートを作り直すと新しい内容で通知されます（古いアラートは削除）。</div>
+    <div class="form-actions"><button type="button" class="btn" onclick="closeModal()">閉じる</button></div>`);
+  tvdRefresh(false);
 }
 
 // 出力レイアウト選択（標準 or 汎用取込で保存したフォーマット）
